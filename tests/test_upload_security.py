@@ -1,175 +1,130 @@
-from flask import Flask, request, jsonify
-from flask_cors import CORS
-import tensorflow as tf
-import numpy as np
-import cv2
-import os
+"""Regression tests for upload handling. The model is replaced with a stub."""
+import importlib.util
+import io
 import tempfile
-import uuid
-from collections import Counter
+from pathlib import Path
 
-# -----------------------------
-# Create app
-# -----------------------------
-app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024
-CORS(app, origins=["http://localhost:5173", "http://127.0.0.1:5173"])
+import cv2
+import numpy as np
+import pytest
+import tensorflow as tf
 
-# Allowed extensions and the leading bytes each file type must have
-FILE_SIGNATURES = {
-    ".png": (b"\x89PNG\r\n\x1a\n",),
-    ".jpg": (b"\xff\xd8\xff",),
-    ".jpeg": (b"\xff\xd8\xff",),
-    ".bmp": (b"BM",),
-    ".webp": (b"RIFF",),
-}
+APP_PATH = Path(__file__).resolve().parent.parent / "backend" / "app.py"
 
 
-def upload_extension(file):
-    """Return the extension if the name and content are allowed, else None."""
-    # The client's file name is used for this check only, never as a path
-    extension = os.path.splitext(file.filename or "")[1].lower()
-    header = file.stream.read(12)
-    file.stream.seek(0)
-    if not header.startswith(FILE_SIGNATURES.get(extension, ())):
-        return None
-    if extension == ".webp" and header[8:12] != b"WEBP":
-        return None
-    return extension
+def image(extension=".png"):
+    pixels = np.arange(64 * 64 * 3, dtype=np.uint32).reshape(64, 64, 3) % 256
+    return cv2.imencode(extension, pixels.astype(np.uint8))[1].tobytes()
 
 
-def safe_destination(folder, extension):
-    """A generated path that is guaranteed to be directly inside folder."""
-    root = os.path.realpath(folder)
-    path = os.path.realpath(os.path.join(root, uuid.uuid4().hex + extension))
-    if os.path.dirname(path) != root:
-        raise ValueError("Upload path is outside the upload folder")
-    return path
+class StubModel:
+    def __init__(self, upload_root):
+        self.upload_root = upload_root
+        self.seen = []  # files on disk while predicting
 
-# -----------------------------
-# Load model
-# -----------------------------
-model = tf.keras.models.load_model("stenosis_model.h5")
+    def predict(self, batch, verbose=0):
+        self.seen += [p for p in self.upload_root.rglob("*") if p.is_file()]
+        return np.array([[0.1, 0.7, 0.1, 0.1]])
 
-grades = ["Grade 0", "Grade 1", "Grade 2", "Grade 3"]
-meanings = ["Normal", "Mild Stenosis", "Moderate Stenosis", "Severe Stenosis"]
 
-# -----------------------------
-# Home route
-# -----------------------------
-@app.route("/")
-def home():
-    return "Backend Running ✅"
+@pytest.fixture
+def setup(monkeypatch, tmp_path):
+    """Run the app two folders deep, so that an escape stays inside tmp_path."""
+    work = tmp_path / "a" / "b"
+    uploads = work / "uploads"
+    uploads.mkdir(parents=True)
+    monkeypatch.chdir(work)
+    monkeypatch.setattr(tempfile, "tempdir", str(uploads))
+    model = StubModel(uploads)
+    monkeypatch.setattr(tf.keras.models, "load_model", lambda *a, **k: model)
+    spec = importlib.util.spec_from_file_location("app_under_test", APP_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.app.test_client(), model, tmp_path, uploads
 
-# -----------------------------
-# Prediction route
-# -----------------------------
-@app.route("/predict", methods=["POST"])
-def predict():
 
-    files = request.files.getlist("files")
+def post(client, *files):
+    data = {"files": [(io.BytesIO(content), name) for name, content in files]}
+    return client.post("/predict", data=data, content_type="multipart/form-data")
 
-    if not files:
-        return jsonify({
-            "status": "error",
-            "message": "No files uploaded"
-        })
 
-    all_probs = []
-    all_labels = []
+def files_under(folder):
+    return [p for p in folder.rglob("*") if p.is_file()]
 
-    accepted = [(f, upload_extension(f)) for f in files]
-    accepted = [(f, extension) for f, extension in accepted if extension]
 
-    if not accepted:
-        return jsonify({
-            "status": "error",
-            "message": "Unsupported file type"
-        }), 415
+@pytest.mark.parametrize("name", [
+    "../escaped.png",
+    "../../escaped.png",
+    "..\\..\\escaped.png",
+    "ABSOLUTE",
+    "sub/dir/escaped.png",
+    "name with spaces; $(x).png",
+    "\u00fcn\u00efc\u00f6de.png",
+    "." * 200 + ".png",
+    "x" * 300 + ".png",
+])
+def test_file_name_never_chooses_the_path(setup, name):
+    client, model, root, uploads = setup
+    if name == "ABSOLUTE":
+        name = str(root / "escaped.png")
 
-    # The folder and everything in it is deleted when the block ends
-    with tempfile.TemporaryDirectory(prefix="stenosis_") as folder:
-        for file, extension in accepted:
-            filepath = safe_destination(folder, extension)
-            file.save(filepath)
+    response = post(client, (name, image()))
 
-            img = cv2.imread(filepath)
+    assert response.status_code in (200, 415)
+    assert files_under(root) == []  # nothing written outside, nothing left over
+    for path in model.seen:
+        assert path.parent.parent == uploads
+        assert len(path.stem) == 32 and int(path.stem, 16) >= 0
 
-            if img is None:
-                continue
 
-            img = cv2.resize(img, (128,128))
-            img = img / 255.0
-            img = np.expand_dims(img, axis=0)
+@pytest.mark.parametrize("name, content", [
+    ("page.html", b"<html></html>"),
+    ("script.py", image()),
+    ("fake.png", b"not an image"),
+    ("tiff_renamed.png", image(".tiff")),
+    ("noextension", image()),
+])
+def test_disallowed_types(setup, name, content):
+    client, model, root, _ = setup
+    response = post(client, (name, content))
+    assert response.status_code == 415
+    assert response.get_json() == {"status": "error", "message": "Unsupported file type"}
+    assert model.seen == []
+    assert files_under(root) == []
 
-            pred = model.predict(img, verbose=0)[0]
 
-            all_probs.append(pred)
-            all_labels.append(int(np.argmax(pred)))
+@pytest.mark.parametrize("name, extension", [
+    ("a.png", ".png"), ("a.JPG", ".jpg"), ("a.jpeg", ".jpg"),
+    ("a.bmp", ".bmp"), ("a.webp", ".webp"),
+])
+def test_normal_uploads(setup, name, extension):
+    client, model, root, _ = setup
+    response = post(client, (name, image(extension)))
+    body = response.get_json()
+    assert response.status_code == 200
+    assert (body["grade"], body["slices_used"]) == ("Grade 1", 1)
+    assert len(model.seen) == 1
+    assert files_under(root) == []
 
-    if len(all_probs) == 0:
-        return jsonify({
-            "status": "error",
-            "message": "Invalid images"
-        })
 
-    # -----------------------------
-    # Combine predictions
-    # -----------------------------
-    avg_prediction = np.mean(all_probs, axis=0)
+def test_bad_file_in_a_batch_is_skipped(setup):
+    client, _, root, _ = setup
+    response = post(client, ("a.png", image()), ("b.txt", b"x"),
+                    ("c.png", image()[:30]))
+    assert response.get_json()["slices_used"] == 1
+    assert files_under(root) == []
 
-    vote = Counter(all_labels)
-    majority_class = vote.most_common(1)[0][0]
 
-    if majority_class == np.argmax(avg_prediction):
-        final_index = majority_class
-    else:
-        final_index = int(np.argmax(avg_prediction))
+def test_oversized_upload(setup):
+    client, model, root, _ = setup
+    response = post(client, ("big.png", b"0" * (32 * 1024 * 1024 + 1)))
+    assert response.status_code == 413
+    assert model.seen == []
 
-    confidence = float(avg_prediction[final_index])
 
-    # -----------------------------
-    # 🚨 STRICT INVALID CHECK (ONLY FOR RANDOM IMAGES)
-    # -----------------------------
-    max_conf = float(np.max(avg_prediction))
-    sorted_probs = sorted(avg_prediction)
-    second_conf = float(sorted_probs[-2])
-    diff = max_conf - second_conf
-
-    # 🔥 ONLY reject very low confidence cases
-    if max_conf < 0.2 and diff < 0.15:
-        return jsonify({
-            "status": "invalid",
-            "message": "❌ Please upload valid MRI images only"
-        })
-
-    # -----------------------------
-    # VALID RESULT
-    # -----------------------------
-    grade = grades[final_index]
-    meaning = meanings[final_index]
-
-    # -----------------------------
-    # ✅ CORRECT WARNING LOGIC
-    # -----------------------------
-    if confidence < 0.4:
-        warning = "Low confidence → Further clinical evaluation required"
-    elif confidence < 0.6:
-        warning = "Moderate confidence"
-    else:
-        warning = "High confidence"
-
-    return jsonify({
-        "status": "success",
-        "grade": str(grade),
-        "description": str(meaning),
-        "confidence": float(round(confidence, 3)),
-        "warning": str(warning),
-        "slices_used": int(len(all_probs))
-    })
-
-# -----------------------------
-# Run server
-# -----------------------------
-if __name__ == "__main__":
-    app.run(debug=False)
+def test_only_the_local_frontend_is_allowed_by_cors(setup):
+    client = setup[0]
+    header = "Access-Control-Allow-Origin"
+    assert header not in client.get("/", headers={"Origin": "https://evil.example"}).headers
+    allowed = client.get("/", headers={"Origin": "http://localhost:5173"})
+    assert allowed.headers[header] == "http://localhost:5173"
