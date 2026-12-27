@@ -4,16 +4,47 @@ import tensorflow as tf
 import numpy as np
 import cv2
 import os
+import tempfile
+import uuid
 from collections import Counter
 
 # -----------------------------
 # Create app
 # -----------------------------
 app = Flask(__name__)
-CORS(app)
+app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024
+CORS(app, origins=["http://localhost:5173", "http://127.0.0.1:5173"])
 
-UPLOAD_FOLDER = "temp"
-os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+# Allowed extensions and the leading bytes each file type must have
+FILE_SIGNATURES = {
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".jpg": (b"\xff\xd8\xff",),
+    ".jpeg": (b"\xff\xd8\xff",),
+    ".bmp": (b"BM",),
+    ".webp": (b"RIFF",),
+}
+
+
+def upload_extension(file):
+    """Return the extension if the name and content are allowed, else None."""
+    # The client's file name is used for this check only, never as a path
+    extension = os.path.splitext(file.filename or "")[1].lower()
+    header = file.stream.read(12)
+    file.stream.seek(0)
+    if not header.startswith(FILE_SIGNATURES.get(extension, ())):
+        return None
+    if extension == ".webp" and header[8:12] != b"WEBP":
+        return None
+    return extension
+
+
+def safe_destination(folder, extension):
+    """A generated path that is guaranteed to be directly inside folder."""
+    root = os.path.realpath(folder)
+    path = os.path.realpath(os.path.join(root, uuid.uuid4().hex + extension))
+    if os.path.dirname(path) != root:
+        raise ValueError("Upload path is outside the upload folder")
+    return path
 
 # -----------------------------
 # Load model
@@ -47,23 +78,34 @@ def predict():
     all_probs = []
     all_labels = []
 
-    for file in files:
-        filepath = os.path.join(UPLOAD_FOLDER, file.filename)
-        file.save(filepath)
+    accepted = [(f, upload_extension(f)) for f in files]
+    accepted = [(f, extension) for f, extension in accepted if extension]
 
-        img = cv2.imread(filepath)
+    if not accepted:
+        return jsonify({
+            "status": "error",
+            "message": "Unsupported file type"
+        }), 415
 
-        if img is None:
-            continue
+    # The folder and everything in it is deleted when the block ends
+    with tempfile.TemporaryDirectory(prefix="stenosis_") as folder:
+        for file, extension in accepted:
+            filepath = safe_destination(folder, extension)
+            file.save(filepath)
 
-        img = cv2.resize(img, (128,128))
-        img = img / 255.0
-        img = np.expand_dims(img, axis=0)
+            img = cv2.imread(filepath)
 
-        pred = model.predict(img, verbose=0)[0]
+            if img is None:
+                continue
 
-        all_probs.append(pred)
-        all_labels.append(int(np.argmax(pred)))
+            img = cv2.resize(img, (128,128))
+            img = img / 255.0
+            img = np.expand_dims(img, axis=0)
+
+            pred = model.predict(img, verbose=0)[0]
+
+            all_probs.append(pred)
+            all_labels.append(int(np.argmax(pred)))
 
     if len(all_probs) == 0:
         return jsonify({
@@ -130,4 +172,4 @@ def predict():
 # Run server
 # -----------------------------
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(debug=False)
